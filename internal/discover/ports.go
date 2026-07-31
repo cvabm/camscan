@@ -5,16 +5,23 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"camscan/internal/model"
 	"camscan/internal/netutil"
+	"camscan/internal/rtsp"
 )
 
-// PortScan probes RTSP ports across full CIDRs (pipeline, high concurrency).
+// PortScan probes RTSP ports, then verifies each hit with an RTSP handshake.
 type PortScan struct{}
+
+type openHit struct {
+	ip   string
+	port int
+}
 
 func (p *PortScan) Run(ctx context.Context, cfg Config, nets []*net.IPNet, out chan<- model.Result) error {
 	ports := cfg.Ports
@@ -48,7 +55,7 @@ func (p *PortScan) Run(ctx context.Context, cfg Config, nets []*net.IPNet, out c
 		}
 		hostEstimate += hc
 	}
-	cfg.logger().Printf("RTSP scan: ~%d hosts × ports %v, workers=%d dial=%s",
+	cfg.logger().Printf("RTSP port scan: ~%d hosts × %v, workers=%d dial=%s",
 		hostEstimate, ports, nWorkers, dialTO)
 
 	type job struct {
@@ -104,7 +111,7 @@ func (p *PortScan) Run(ctx context.Context, cfg Config, nets []*net.IPNet, out c
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				cfg.logger().Printf("progress jobs=%d open=%d",
+				cfg.logger().Printf("port progress jobs=%d open=%d",
 					atomic.LoadInt64(&doneJobs), atomic.LoadInt64(&openCount))
 			}
 		}
@@ -156,36 +163,158 @@ enqueue:
 	wg.Wait()
 	close(stopProg)
 
-	cfg.logger().Printf("scan done in %s  probes=%d  open=%d",
-		time.Since(start).Round(time.Millisecond), enqueued, atomic.LoadInt64(&openCount))
-
+	var opens []openHit
 	hosts.Range(func(key, value any) bool {
 		ip := key.(string)
 		hp := value.(*hostPorts)
 		hp.mu.Lock()
-		plist := append([]int(nil), hp.ports...)
-		hp.mu.Unlock()
-		if len(plist) == 0 {
-			return true
+		for _, port := range hp.ports {
+			opens = append(opens, openHit{ip: ip, port: port})
 		}
+		hp.mu.Unlock()
+		return true
+	})
+
+	cfg.logger().Printf("port scan done in %s  probes=%d  tcp_open=%d",
+		time.Since(start).Round(time.Millisecond), enqueued, len(opens))
+
+	if len(opens) == 0 || ctx.Err() != nil {
+		return nil
+	}
+
+	// Phase 2: RTSP OPTIONS/DESCRIBE — only keep real RTSP endpoints
+	return verifyRTSP(ctx, cfg, opens, out)
+}
+
+func verifyRTSP(ctx context.Context, cfg Config, opens []openHit, out chan<- model.Result) error {
+	cfg.logger().Printf("RTSP verify: checking %d endpoint(s)...", len(opens))
+	start := time.Now()
+
+	type verified struct {
+		ip   string
+		port int
+		pr   rtsp.ProbeResult
+	}
+
+	nWorkers := 64
+	if len(opens) < nWorkers {
+		nWorkers = len(opens)
+		if nWorkers < 1 {
+			nWorkers = 1
+		}
+	}
+	jobs := make(chan openHit, nWorkers*2)
+	var wg sync.WaitGroup
+	var okCount, failCount int64
+	var mu sync.Mutex
+	var goods []verified
+
+	// Group by IP later for merged results
+	worker := func() {
+		defer wg.Done()
+		for h := range jobs {
+			if ctx.Err() != nil {
+				continue
+			}
+			pr := rtsp.Probe(ctx, h.ip, h.port, 2*time.Second)
+			if !pr.OK {
+				atomic.AddInt64(&failCount, 1)
+				if cfg.Verbose {
+					cfg.logger().Printf("  FAIL %s:%d (not RTSP / no reply)", h.ip, h.port)
+				}
+				continue
+			}
+			atomic.AddInt64(&okCount, 1)
+			if cfg.Verbose {
+				auth := ""
+				if pr.AuthRequired {
+					auth = " auth"
+				}
+				cfg.logger().Printf("  OK   %s  status=%d%s", pr.URL, pr.Status, auth)
+			}
+			mu.Lock()
+			goods = append(goods, verified{ip: h.ip, port: h.port, pr: pr})
+			mu.Unlock()
+		}
+	}
+
+	wg.Add(nWorkers)
+	for i := 0; i < nWorkers; i++ {
+		go worker()
+	}
+	for _, h := range opens {
+		select {
+		case <-ctx.Done():
+		case jobs <- h:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	cfg.logger().Printf("RTSP verify done in %s  ok=%d  fail=%d",
+		time.Since(start).Round(time.Millisecond), okCount, failCount)
+
+	// Merge by IP (no password attempts)
+	byIP := map[string][]verified{}
+	for _, g := range goods {
+		byIP[g.ip] = append(byIP[g.ip], g)
+	}
+
+	for ip, list := range byIP {
+		var ports []int
 		var urls []string
-		for _, port := range plist {
-			urls = append(urls, fmt.Sprintf("rtsp://%s:%d/", ip, port))
+		auth := false
+		status := 0
+		server := ""
+		for _, v := range list {
+			ports = append(ports, v.port)
+			urls = append(urls, v.pr.URL)
+			if v.pr.AuthRequired || v.pr.Status == 401 {
+				auth = true
+			}
+			if status == 0 || v.pr.Status == 200 {
+				status = v.pr.Status
+			}
+			if v.pr.Server != "" {
+				server = v.pr.Server
+			}
+		}
+
+		state := "alive"
+		conf := 92
+		if status == 200 && !auth {
+			state = "open"
+			conf = 98
+		} else if auth || status == 401 {
+			state = "auth"
+			conf = 95
+		}
+
+		extra := map[string]string{
+			"rtsp_status": strconv.Itoa(status),
+			"rtsp_state":  state,
+		}
+		if server != "" {
+			extra["server"] = server
+		}
+		if state == "auth" {
+			extra["auth"] = "required"
 		}
 		r := model.Result{
 			IP:         ip,
-			Ports:      plist,
+			Ports:      ports,
 			Protocols:  []string{"rtsp"},
 			URLs:       urls,
 			Source:     "rtsp",
-			Confidence: 90,
+			Confidence: conf,
+			Extra:      extra,
+			Name:       fmt.Sprintf("rtsp-%s", state),
 		}
 		select {
 		case out <- r:
 		case <-ctx.Done():
-			return false
+			return nil
 		}
-		return true
-	})
+	}
 	return nil
 }

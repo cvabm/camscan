@@ -19,7 +19,7 @@ import (
 	"camscan/internal/netutil"
 )
 
-const version = "2.0.0"
+const version = "2.3.0"
 
 func main() {
 	os.Exit(run())
@@ -89,7 +89,7 @@ func run() int {
 		}
 	}
 
-	logger.Printf("step2: RTSP scan ports 554,8554 on %d segment(s), timeout=%s", len(cidrs), timeout)
+	logger.Printf("step2: TCP 554/8554 on %d segment(s), then RTSP handshake verify, timeout=%s", len(cidrs), timeout)
 	t1 := time.Now()
 	engine := &discover.Engine{Config: discover.Config{
 		CIDRs:       cidrs,
@@ -105,7 +105,7 @@ func run() int {
 		logger.Printf("scan: %v", err)
 		return 1
 	}
-	logger.Printf("step2 done in %s — %d camera(s)", time.Since(t1).Round(time.Millisecond), len(cams))
+	logger.Printf("step2 done in %s — %d verified RTSP", time.Since(t1).Round(time.Millisecond), len(cams))
 	logger.Printf("total %s", time.Since(t0).Round(time.Millisecond))
 
 	return writeCams(outFile, format, cams)
@@ -155,20 +155,43 @@ func writeCams(outFile, format string, cams []model.Camera) int {
 		_ = enc.Encode(cams)
 	case "csv":
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"ip", "ports", "urls"})
+		_ = cw.Write([]string{"ip", "ports", "state", "status", "urls"})
 		for _, c := range cams {
-			_ = cw.Write([]string{c.IP, joinInts(c.Ports), strings.Join(c.URLs, ";")})
+			ex := c.Extra
+			if ex == nil {
+				ex = map[string]string{}
+			}
+			_ = cw.Write([]string{
+				c.IP,
+				joinInts(c.Ports),
+				ex["rtsp_state"],
+				ex["rtsp_status"],
+				strings.Join(c.URLs, ";"),
+			})
 		}
 		cw.Flush()
 	default:
 		if len(cams) == 0 {
-			fmt.Fprintln(w, "(no cameras found)")
+			fmt.Fprintln(w, "(no verified RTSP found)")
 			return 0
 		}
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "IP\tPORTS\tURLS")
+		fmt.Fprintln(tw, "IP\tPORTS\tSTATE\tSTATUS\tURLS")
 		for _, c := range cams {
-			fmt.Fprintf(tw, "%s\t%s\t%s\n", c.IP, joinInts(c.Ports), strings.Join(c.URLs, " "))
+			ex := c.Extra
+			if ex == nil {
+				ex = map[string]string{}
+			}
+			state := ex["rtsp_state"]
+			if state == "" {
+				state = "-"
+			}
+			st := ex["rtsp_status"]
+			if st == "" {
+				st = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				c.IP, joinInts(c.Ports), state, st, strings.Join(c.URLs, " "))
 		}
 		_ = tw.Flush()
 	}
