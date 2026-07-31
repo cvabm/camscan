@@ -1,0 +1,17 @@
+# Build
+camscan
+camscan.exe
+*.exe
+
+# Output / logs
+cameras*.txt
+cameras*.json
+cameras*.csv
+*.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
