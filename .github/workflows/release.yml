@@ -33,38 +33,30 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
+          set -euo pipefail
           if [ -n "${{ inputs.version }}" ]; then
             VER="${{ inputs.version }}"
           else
-            VER=$(grep -oP 'const version = "\K[^"]+' main.go)
+            # matches: var version = "x.y.z"  or  const version = "x.y.z"
+            VER=$(grep -E '^(var|const) version = "' main.go | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
           fi
           VER="${VER#v}"
           if [ -z "$VER" ]; then
-            echo "Failed to resolve version" >&2
+            echo "Failed to resolve version from input or main.go" >&2
             exit 1
           fi
           TAG="v${VER}"
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=${VER}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
           echo "Resolved version=${VER} tag=${TAG}"
-
-      - name: Check tag does not already exist
-        if: ${{ !inputs.dry_run }}
-        run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists locally/remotely in history" >&2
-            exit 1
-          fi
-          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
-            echo "Tag $TAG already exists on origin" >&2
-            exit 1
-          fi
 
       - name: Build binaries
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           LDFLAGS="-s -w -X main.version=${VERSION}"
 
@@ -83,34 +75,53 @@ jobs:
           build darwin  amd64 ""
           build darwin  arm64 ""
 
-          cd dist
-          sha256sum * > checksums.txt
-          ls -la
+          (
+            cd dist
+            sha256sum * > checksums.txt
+            ls -la
+          )
+
+          # Ensure files exist for release upload
+          test -f "dist/camscan_${VERSION}_windows_amd64.exe"
+          test -f "dist/checksums.txt"
+          echo "Built files:"
+          find dist -type f -printf '%p %s\n'
 
       - name: Create and push tag
         if: ${{ !inputs.dry_run }}
         env:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release ${TAG}"
-          git push origin "$TAG"
 
-      - name: Create GitHub Release
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "Tag ${TAG} already exists on origin — skip create/push"
+          else
+            git tag -a "$TAG" -m "Release ${TAG}"
+            git push origin "$TAG"
+            echo "Pushed tag ${TAG}"
+          fi
+
+      - name: Create / update GitHub Release with binaries
         if: ${{ !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: ${{ steps.ver.outputs.tag }}
+          name: camscan ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
+          make_latest: true
+          fail_on_unmatched_files: true
           files: |
-            dist/*
+            dist/camscan_*
+            dist/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload build artifacts (dry-run / always keep)
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: camscan-${{ steps.ver.outputs.version }}
           path: dist/*
+          if-no-files-found: error
