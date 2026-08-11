@@ -19,7 +19,8 @@ import (
 	"camscan/internal/netutil"
 )
 
-const version = "2.3.0"
+// Overridable at build time: -ldflags "-X main.version=2.3.0"
+var version = "2.3.0"
 
 func main() {
 	os.Exit(run())
